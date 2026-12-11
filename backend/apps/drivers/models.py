@@ -9,12 +9,38 @@ class DriverApplication(models.Model):
         APPROVED = 'approved', 'Approuvé'
         REJECTED = 'rejected', 'Refusé'
 
-    applicant = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='driver_application')
+    applicant = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='driver_application', null=True, blank=True)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+
+    # Identité publique (candidature depuis la landing, sans compte)
+    full_name = models.CharField(max_length=120, blank=True)
+    email = models.EmailField(blank=True)
+    phone = models.CharField(max_length=30, blank=True)
+    city = models.CharField(max_length=80, blank=True)
+
+    # Permis & expérience
     experience_years = models.IntegerField(default=0)
-    has_valid_license = models.BooleanField(default=False)
+    license_type = models.CharField(max_length=10, blank=True)
     license_number = models.CharField(max_length=50, blank=True)
+    license_obtained_at = models.DateField(null=True, blank=True)
     license_expiry = models.DateField(null=True, blank=True)
+    has_valid_license = models.BooleanField(default=False)
+
+    # Disponibilité, garantie, références
+    class Availability(models.TextChoices):
+        FULL = 'full', 'Temps plein'
+        PART = 'part', 'Temps partiel'
+        WEEKEND = 'weekend', 'Week-ends uniquement'
+    availability = models.CharField(max_length=20, choices=Availability.choices, default=Availability.FULL)
+    guarantee_type = models.CharField(max_length=60, blank=True)
+    references = models.TextField(blank=True)
+
+    # Véhicule & conformité
+    has_vehicle = models.BooleanField(default=False)
+    vehicle_description = models.CharField(max_length=120, blank=True)
+    has_insurance = models.BooleanField(default=False)
+    professional_status = models.CharField(max_length=60, blank=True)
+    message = models.TextField(blank=True)
     license_document = models.ImageField(upload_to='drivers/licenses/', null=True, blank=True)
     has_clean_criminal_record = models.BooleanField(default=False)
     criminal_record_document = models.ImageField(upload_to='drivers/criminal/', null=True, blank=True)
@@ -33,21 +59,27 @@ class DriverApplication(models.Model):
         verbose_name_plural = "Candidatures chauffeurs"
 
     def __str__(self):
-        return f'{self.applicant.get_full_name()} — {self.status}'
+        name = self.applicant.get_full_name() if self.applicant else self.full_name
+        return f'{name} — {self.status}'
+
+    @property
+    def compliance_checks(self):
+        """Critères du score de conformité — chacun vaut 1/9 du total."""
+        return [
+            {'key': 'valid_license', 'label': 'Permis déclaré valide', 'ok': self.has_valid_license},
+            {'key': 'license_doc', 'label': 'Document permis déposé', 'ok': bool(self.license_document)},
+            {'key': 'clean_record', 'label': 'Casier vierge déclaré', 'ok': self.has_clean_criminal_record},
+            {'key': 'criminal_doc', 'label': 'Document casier déposé', 'ok': bool(self.criminal_record_document)},
+            {'key': 'medical_cert', 'label': 'Certificat médical déclaré', 'ok': self.has_medical_certificate},
+            {'key': 'medical_doc', 'label': 'Document médical déposé', 'ok': bool(self.medical_certificate_document)},
+            {'key': 'driving_test', 'label': 'Test de conduite réussi', 'ok': self.driving_test_passed},
+            {'key': 'training', 'label': 'Formation AutoLink suivie', 'ok': self.training_completed},
+            {'key': 'experience', 'label': 'Expérience ≥ 2 ans', 'ok': self.experience_years >= 2},
+        ]
 
     @property
     def compliance_score(self):
-        checks = [
-            self.has_valid_license,
-            self.has_clean_criminal_record,
-            self.has_medical_certificate,
-            self.driving_test_passed,
-            self.training_completed,
-            bool(self.license_document),
-            bool(self.criminal_record_document),
-            bool(self.medical_certificate_document),
-            self.experience_years >= 2,
-        ]
+        checks = [c['ok'] for c in self.compliance_checks]
         return round((sum(checks) / len(checks)) * 100)
 
 
@@ -68,3 +100,24 @@ class DriverProfile(models.Model):
 
     def __str__(self):
         return f'Chauffeur: {self.driver.get_full_name()}'
+
+
+class DriverEarning(models.Model):
+    driver = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name='driver_earnings',
+    )
+    booking = models.OneToOneField(
+        'bookings.Booking',
+        on_delete=models.PROTECT,
+        related_name='driver_earning',
+    )
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.driver} — {self.amount} FCFA'

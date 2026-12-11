@@ -1,11 +1,21 @@
 from django.db import models
+from django.db import transaction
+from django.db.models import F
 from django.conf import settings
 from django.core.validators import MinValueValidator, MaxValueValidator
 from django.utils import timezone
 from decimal import Decimal
+from datetime import datetime
+from math import ceil
 
 
-COMMISSION_RATE = Decimal('0.50')
+COMMISSION_RATE = Decimal(str(getattr(settings, 'COMMISSION_RATE', 0.15)))
+
+
+def commission_rate():
+    """Taux de commission AutoLink (paramétrable par l'admin, 50 % par défaut)."""
+    from apps.users.models import PlatformSettings
+    return Decimal(str(PlatformSettings.current().commission_rate or COMMISSION_RATE))
 
 
 class Booking(models.Model):
@@ -25,21 +35,45 @@ class Booking(models.Model):
     client = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='bookings')
     vehicle = models.ForeignKey('vehicles.Vehicle', on_delete=models.PROTECT, related_name='bookings')
     driver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='driven_bookings')
+    driver_response = models.CharField(
+        max_length=20,
+        choices=[('not_applicable', 'Sans objet'), ('offered', 'Proposée'),
+                 ('accepted', 'Acceptée'), ('refused', 'Refusée')],
+        default='not_applicable',
+    )
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
 
     driver_type = models.CharField(max_length=20, choices=DriverType.choices, default=DriverType.NONE)
+    # Réponse du propriétaire à une nouvelle demande (écran « Demandes de location »).
+    # Un refus annule la réservation et rembourse intégralement le client.
+    owner_response = models.CharField(
+        max_length=20, default='pending',
+        choices=[('pending', 'En attente'), ('accepted', 'Acceptée'), ('refused', 'Refusée')])
+    owner_responded_at = models.DateTimeField(null=True, blank=True)
 
     start_date = models.DateField()
     end_date = models.DateField()
+    start_time = models.TimeField(null=True, blank=True)
+    end_time = models.TimeField(null=True, blank=True)
+    delivery_requested = models.BooleanField(default=False)
+    driver_fee = models.DecimalField(max_digits=12, decimal_places=2, default=0)
+    delivery_fee = models.DecimalField(max_digits=10, decimal_places=2, default=0)
+    terms_accepted_at = models.DateTimeField(null=True, blank=True)
+    debit_authorized_at = models.DateTimeField(null=True, blank=True)
+    terms_version = models.CharField(max_length=30, blank=True)
     pickup_address = models.TextField(blank=True)
     dropoff_address = models.TextField(blank=True)
     notes = models.TextField(blank=True)
+    modification = models.JSONField(
+        null=True, blank=True,
+        help_text='Modification proposée en attente de validation propriétaire '
+                  '({patch, delta, subtotal, delta_paid})')
 
     daily_rate = models.DecimalField(max_digits=10, decimal_places=2)
     days = models.IntegerField(validators=[MinValueValidator(1)])
     discount_percent = models.IntegerField(
         default=0, validators=[MinValueValidator(0), MaxValueValidator(50)],
-        help_text='Dégressivité longue durée : -5 % dès 7 jours, -10 % dès 30 jours.')
+        help_text='Dégressivité longue durée — seuils et taux configurés dans PlatformSettings.')
     subtotal = models.DecimalField(max_digits=12, decimal_places=2)
     commission_amount = models.DecimalField(max_digits=12, decimal_places=2)
     owner_amount = models.DecimalField(max_digits=12, decimal_places=2)
@@ -49,10 +83,20 @@ class Booking(models.Model):
 
     dispute_reason = models.TextField(blank=True)
     dispute_opened_at = models.DateTimeField(null=True, blank=True)
+    dispute_owner_response = models.TextField(blank=True)
+    dispute_owner_responded_at = models.DateTimeField(null=True, blank=True)
+    dispute_decision = models.CharField(max_length=10, blank=True)
+    dispute_resolution_note = models.TextField(blank=True)
+    dispute_resolved_at = models.DateTimeField(null=True, blank=True)
+    dispute_resolved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True,
+        on_delete=models.SET_NULL, related_name='disputes_resolved')
 
     client_rating = models.IntegerField(null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(5)])
     client_review = models.TextField(blank=True)
     driver_rating = models.IntegerField(null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(5)])
+    owner_rating = models.IntegerField(null=True, blank=True, validators=[MinValueValidator(1), MaxValueValidator(5)])
+    owner_review = models.TextField(blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -65,15 +109,37 @@ class Booking(models.Model):
     def __str__(self):
         return f'BK-{self.pk:04d} — {self.client} / {self.vehicle}'
 
-    def save(self, *args, **kwargs):
+    def calculate_price(self):
+        timed = self.start_time is not None and self.end_time is not None
         if self.start_date and self.end_date:
-            self.days = (self.end_date - self.start_date).days or 1
-        # Tarification dynamique : dégressivité longue durée
-        self.discount_percent = 10 if self.days >= 30 else 5 if self.days >= 7 else 0
+            duration = (datetime.combine(self.end_date, self.end_time) - datetime.combine(self.start_date, self.start_time)).total_seconds() if timed else (self.end_date - self.start_date).days * 86400
+            self.days = max(1, ceil(duration / 86400))
         gross = self.daily_rate * self.days
-        self.subtotal = (gross * Decimal(100 - self.discount_percent) / 100).quantize(Decimal('0.01'))
-        self.commission_amount = (self.subtotal * COMMISSION_RATE).quantize(Decimal('0.01'))
-        self.owner_amount = self.subtotal - self.commission_amount
+        from apps.users.models import PlatformSettings
+        ps = PlatformSettings.current()
+        # Dégressivité longue durée — règles configurables dans les paramètres plateforme.
+        mid_days = int(ps.discount_mid_days or 0)
+        mid_pct = int(ps.discount_mid_percent or 0)
+        long_days = int(ps.discount_long_days or 0)
+        long_pct = int(ps.discount_long_percent or 0)
+        self.discount_percent = 0 if timed else (
+            long_pct if long_days and self.days >= long_days
+            else mid_pct if mid_days and self.days >= mid_days else 0)
+        self.driver_fee = Decimal(str(ps.driver_daily_fee)) * self.days if self.driver_type != self.DriverType.NONE else Decimal('0')
+        self.delivery_fee = Decimal(str(ps.delivery_fee or 5000)) if timed and self.delivery_requested else Decimal('0')
+        # La commission ne s'applique que sur la location : les frais chauffeur
+        # reviennent au chauffeur, les frais de livraison à la plateforme.
+        rental = (gross * Decimal(100 - self.discount_percent) / 100).quantize(Decimal('0.01'))
+        self.subtotal = (rental + self.driver_fee + self.delivery_fee).quantize(Decimal('0.01'))
+        self.commission_amount = (rental * commission_rate()).quantize(Decimal('0.01'))
+        self.owner_amount = rental - self.commission_amount
+
+    def save(self, *args, **kwargs):
+        reprice = kwargs.pop('reprice', True)
+        price_fields = ('start_date', 'end_date', 'start_time', 'end_time', 'daily_rate', 'driver_type', 'delivery_requested')
+        previous = type(self).objects.filter(pk=self.pk).values(*price_fields).first() if self.pk else None
+        if reprice and (previous is None or any(previous[field] != getattr(self, field) for field in price_fields)):
+            self.calculate_price()
         super().save(*args, **kwargs)
 
     def sync_vehicle_status(self):
@@ -90,17 +156,60 @@ class Booking(models.Model):
 
     def finish(self):
         """Termine la location : véhicule libéré + caution versée au propriétaire."""
-        if self.status in ('completed', 'cancelled'):
+        with transaction.atomic():
+            booking = Booking.objects.select_for_update().select_related(
+                'vehicle', 'client', 'vehicle__owner',
+            ).get(pk=self.pk)
+            if booking.status == 'cancelled':
+                return
+            if booking.status != 'completed':
+                booking.status = self.Status.COMPLETED
+                booking.save(update_fields=['status', 'updated_at'])
+                booking.sync_vehicle_status()
+                booking._release_escrow()
+                booking._credit_referral()
+                booking._release_deposit()
+                booking._notify_end()
+            booking._record_driver_earning()
+            self.status = booking.status
+            self.updated_at = booking.updated_at
+
+    def _record_driver_earning(self):
+        """Crédite le chauffeur : forfait journalier × jours, versé sur son solde AutoLink."""
+        if not self.driver_id:
             return
-        self.status = self.Status.COMPLETED
-        self.save(update_fields=['status', 'updated_at'])
-        self.sync_vehicle_status()
-        self._release_escrow()
-        self._release_deposit()
-        self._notify_end()
+        from apps.drivers.models import DriverEarning, DriverProfile
+        from apps.payments.models import WalletTransaction
+
+        amount = self.driver_fee
+        payment = getattr(self, 'payment', None)
+        if amount <= 0 or not payment or payment.status != 'completed':
+            return
+        funded = payment.amount - payment.commission - payment.owner_payout - self.delivery_fee
+        if funded < amount:
+            return
+        DriverProfile.objects.get_or_create(driver_id=self.driver_id)
+        profile = DriverProfile.objects.select_for_update().get(driver_id=self.driver_id)
+        _, created = DriverEarning.objects.get_or_create(
+            booking_id=self.pk,
+            defaults={'driver_id': self.driver_id, 'amount': amount},
+        )
+        if created:
+            DriverProfile.objects.filter(pk=profile.pk).update(
+                total_earned=F('total_earned') + amount,
+                total_trips=F('total_trips') + 1,
+            )
+            driver = self.driver.__class__.objects.select_for_update().get(pk=self.driver_id)
+            driver.balance = (driver.balance or 0) + amount
+            driver.save(update_fields=['balance', 'updated_at'])
+            WalletTransaction.objects.create(
+                user=driver, kind='topup', method='wallet', amount=amount,
+                balance_after=driver.balance, reference=f'DRV-{self.pk:04d}',
+                note=f'Rémunération chauffeur — {self}',
+            )
 
     def _release_escrow(self):
-        """Libère la caution : le propriétaire reçoit ses 50%."""
+        """Libère le séquestre : le propriétaire reçoit sa part (85 %)."""
         try:
             payment = self.payment
         except Exception:
@@ -128,6 +237,44 @@ class Booking(models.Model):
             title='Location terminée',
             message=f'Votre location du véhicule {self.vehicle} est terminée. Merci d\'avoir utilisé AutoLink.',
         )
+
+    def _credit_referral(self):
+        """Parrainage : le filleul termine sa 1re location → parrain crédité de 5 000 FCFA
+        de crédits parrainage + bonus de bienvenue de 2 000 FCFA pour le filleul."""
+        from apps.users.models import Notification
+        parrain = self.client.referred_by
+        if not parrain:
+            return
+        already_done = (Booking.objects.filter(client=self.client, status='completed')
+                        .exclude(pk=self.pk).exists())
+        if already_done:
+            return
+        from apps.users.notif_utils import notif_allowed, notify_user
+        from apps.payments.models import WalletTransaction
+        UserModel = self.client.__class__
+        parrain = UserModel.objects.select_for_update().get(pk=parrain.pk)
+        parrain.referral_credits += Decimal('5000')
+        parrain.balance = (parrain.balance or 0) + Decimal('5000')
+        parrain.save(update_fields=['referral_credits', 'balance', 'updated_at'])
+        WalletTransaction.objects.create(
+            user=parrain, kind='topup', method='wallet', amount=Decimal('5000'),
+            balance_after=parrain.balance, reference=f'REF-{self.client_id}',
+            note=f'Bonus parrainage — 1re location de {self.client.get_full_name() or self.client.username}',
+        )
+        notify_user(parrain, 'Bonus parrainage',
+                    f'{self.client.get_full_name() or self.client.username} a terminé sa première location — 5 000 FCFA crédités sur votre portefeuille.')
+        if not self.client.referral_credits and notif_allowed(self.client, 'push'):
+            client = UserModel.objects.select_for_update().get(pk=self.client_id)
+            client.referral_credits = Decimal('2000')
+            client.balance = (client.balance or 0) + Decimal('2000')
+            client.save(update_fields=['referral_credits', 'balance', 'updated_at'])
+            WalletTransaction.objects.create(
+                user=client, kind='topup', method='wallet', amount=Decimal('2000'),
+                balance_after=client.balance, reference=f'REF-WELCOME-{client.pk}',
+                note='Bonus de bienvenue parrainage',
+            )
+            notify_user(client, 'Bonus de bienvenue',
+                        '2 000 FCFA de bonus de bienvenue crédités sur votre portefeuille grâce au parrainage.')
 
     @classmethod
     def auto_complete_expired(cls):

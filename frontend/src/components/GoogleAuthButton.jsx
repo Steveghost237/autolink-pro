@@ -1,7 +1,10 @@
-import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import React, { useEffect, useRef, useState } from 'react';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
-import { X, Mail, Loader } from 'lucide-react';
+import { Loader } from 'lucide-react';
+
+const CLIENT_ID = process.env.REACT_APP_GOOGLE_CLIENT_ID || '';
+const GSI_SRC = 'https://accounts.google.com/gsi/client';
 
 // Logo Google officiel (SVG multicolore)
 const GoogleIcon = () => (
@@ -13,71 +16,129 @@ const GoogleIcon = () => (
   </svg>
 );
 
-export default function GoogleAuthButton({ label = 'Continuer avec Google' }) {
+let gsiPromise = null;
+let gsiReady = false;
+// Handler credential du bouton qui a déclenché le flux en cours (la page peut
+// monter plusieurs instances du bouton — Google n'accepte qu'un seul callback).
+let gsiHandler = null;
+
+const loadGsi = () => {
+  if (!gsiPromise) {
+    gsiPromise = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = GSI_SRC; s.async = true; s.defer = true;
+      s.onload = resolve; s.onerror = reject;
+      document.head.appendChild(s);
+    });
+  }
+  return gsiPromise;
+};
+
+// google.accounts.id.initialize() ne doit être appelé qu'une seule fois pour
+// toute la page (sinon warning GSI et seule la dernière config est utilisée).
+const ensureInit = () => {
+  if (gsiReady || !window.google) return;
+  window.google.accounts.id.initialize({
+    client_id: CLIENT_ID,
+    use_fedcm_for_prompt: true,
+    callback: (resp) => { if (gsiHandler) gsiHandler(resp.credential); },
+  });
+  gsiReady = true;
+};
+
+/* Bouton « Continuer avec Google » stylisé maison.
+   Le clic déclenche google.accounts.id.prompt() (même flux credential que
+   le bouton officiel). Si le prompt est bloqué (cooldown après refus),
+   on bascule sur le bouton officiel Google en secours.
+   `role` (CLIENT/OWNER/DRIVER) n'est transmis qu'à l'inscription — sur la page
+   de connexion le compte existant garde son rôle. */
+export default function GoogleAuthButton({ label = 'Continuer avec Google', role }) {
   const { googleLogin, getDashboardPath } = useAuth();
   const navigate = useNavigate();
-  const [open, setOpen] = useState(false);
-  const [email, setEmail] = useState('');
-  const [name, setName] = useState('');
-  const [loading, setLoading] = useState(false);
+  const [params] = useSearchParams();
+  const next = params.get('next');
+  const btnRef = useRef(null);
+  const [ready, setReady] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [official, setOfficial] = useState(false); // fallback bouton Google
+  const roleRef = useRef(role);
+  roleRef.current = role;
 
-  const submit = async () => {
-    if (!email.includes('@')) { setError('Entrez une adresse Gmail valide.'); return; }
-    setLoading(true); setError('');
-    const parts = name.trim().split(/\s+/);
+  const handleCredential = async (credential) => {
+    setBusy(true); setError('');
     const res = await googleLogin({
-      email,
-      first_name: parts[0] || '',
-      last_name: parts.slice(1).join(' ') || '',
-      google_id: '',
+      credential,
+      ...(roleRef.current ? { role: roleRef.current } : {}),
     });
-    setLoading(false);
-    if (res.success) { setOpen(false); navigate(getDashboardPath(res.user.role)); }
-    else setError(res.error);
+    setBusy(false);
+    if (res.success) navigate(next || getDashboardPath(res.user.role));
+    else setError(res.error || 'Connexion Google impossible.');
   };
 
-  return (
-    <>
-      <button type="button" onClick={() => setOpen(true)}
-        className="w-full flex items-center justify-center gap-3 border-2 border-slate-200 hover:border-slate-300 hover:bg-slate-50 rounded-xl py-3 font-semibold text-slate-700 transition-all">
+  useEffect(() => {
+    if (!CLIENT_ID) return;
+    let cancelled = false;
+    loadGsi().then(() => {
+      if (cancelled || !window.google) return;
+      ensureInit();
+      setReady(true);
+    }).catch(() => setError('Impossible de charger Google Sign-In.'));
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Rendu du bouton officiel en cas de besoin (prompt bloqué par Google)
+  useEffect(() => {
+    if (!official || !window.google || !btnRef.current) return;
+    gsiHandler = handleCredential;
+    window.google.accounts.id.renderButton(btnRef.current, {
+      theme: 'outline', size: 'large', shape: 'rectangular',
+      text: 'continue_with', locale: 'fr', width: 550,
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [official]);
+
+  const handleClick = () => {
+    if (!ready || !window.google || busy) return;
+    setError('');
+    gsiHandler = handleCredential;
+    window.google.accounts.id.prompt((notification) => {
+      if (notification.isNotDisplayed() || notification.isSkippedMoment()) {
+        setOfficial(true); // prompt refusé → bouton officiel en secours
+      }
+    });
+  };
+
+  if (!CLIENT_ID) {
+    return (
+      <button type="button" disabled title="Configurer REACT_APP_GOOGLE_CLIENT_ID"
+        className="w-full flex items-center justify-center gap-3 border-2 border-slate-200 rounded-xl py-3 font-semibold text-slate-400 cursor-not-allowed">
         <GoogleIcon /> {label}
       </button>
+    );
+  }
 
-      {open && (
-        <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-50 px-4">
-          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-sm p-6">
-            <div className="flex items-center justify-between mb-5">
-              <div className="flex items-center gap-2 font-bold text-slate-900"><GoogleIcon /> Compte Google</div>
-              <button onClick={() => setOpen(false)} className="p-1.5 rounded-lg hover:bg-slate-100"><X size={18} /></button>
-            </div>
-            <div className="space-y-4">
-              <div>
-                <label className="label">Adresse Gmail</label>
-                <div className="relative">
-                  <Mail size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
-                  <input type="email" className="input-field pl-10" placeholder="prenom.nom@gmail.com"
-                    value={email} onChange={e => setEmail(e.target.value)} autoFocus />
-                </div>
-              </div>
-              <div>
-                <label className="label">Nom complet <span className="text-slate-400">(première connexion)</span></label>
-                <input type="text" className="input-field" placeholder="Prénom Nom"
-                  value={name} onChange={e => setName(e.target.value)} />
-              </div>
-              {error && <p className="text-sm text-red-600">{error}</p>}
-              <button onClick={submit} disabled={loading}
-                className="btn-primary w-full py-3 flex items-center justify-center gap-2 disabled:opacity-50">
-                {loading && <Loader size={16} className="animate-spin" />}
-                {loading ? 'Connexion...' : 'Continuer'}
-              </button>
-              <p className="text-xs text-slate-400 text-center">
-                Si le compte n'existe pas, il sera créé automatiquement avec le rôle Client.
-              </p>
-            </div>
-          </div>
+  return (
+    <div className="w-full">
+      {busy ? (
+        <div className="w-full flex items-center justify-center gap-3 bg-white border-2 border-slate-200 rounded-xl py-3.5 text-sm font-bold text-slate-500 shadow-sm">
+          <Loader size={16} className="animate-spin text-teal-600" /> Connexion Google…
         </div>
+      ) : official ? (
+        <div ref={btnRef} className="w-full flex justify-center [&>div]:!w-full" />
+      ) : (
+        <button type="button" onClick={handleClick} disabled={!ready}
+          className="group w-full flex items-center justify-center gap-3 bg-white border-2 border-slate-200 hover:border-slate-300 rounded-xl py-3.5 px-5 shadow-sm hover:shadow-md transition-all duration-200 active:scale-[0.985] disabled:opacity-60 disabled:cursor-not-allowed">
+          <span className="flex items-center justify-center w-6 h-6 rounded-full bg-white ring-1 ring-slate-200 group-hover:ring-slate-300 transition-all">
+            <GoogleIcon />
+          </span>
+          <span className="text-sm font-bold text-slate-700 group-hover:text-slate-900 transition-colors">
+            {ready ? label : 'Chargement…'}
+          </span>
+        </button>
       )}
-    </>
+      {error && <p className="text-xs text-red-600 text-center mt-2">{error}</p>}
+    </div>
   );
 }

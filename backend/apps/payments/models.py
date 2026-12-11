@@ -34,6 +34,10 @@ class Payment(models.Model):
     owner_payout = models.DecimalField(max_digits=12, decimal_places=2)
     escrow_status = models.CharField(max_length=20, choices=Escrow.choices, default=Escrow.HELD)
     transaction_ref = models.CharField(max_length=200, blank=True)
+    provider_ref = models.CharField(max_length=200, blank=True)
+    provider_status = models.CharField(max_length=100, blank=True)
+    provider_token = models.CharField(max_length=500, blank=True)
+    provider_pay_token = models.CharField(max_length=500, blank=True)
     paid_at = models.DateTimeField(null=True, blank=True)
     payout_done = models.BooleanField(default=False)
     payout_at = models.DateTimeField(null=True, blank=True)
@@ -58,7 +62,7 @@ class Payment(models.Model):
         return f'PAY-{self.pk:04d} — {self.amount} FCFA ({self.status})'
 
     def release_escrow(self):
-        """Fin de location sans litige : verse les 50% au propriétaire."""
+        """Fin de location sans litige : verse sa part (85 %) au propriétaire."""
         from django.utils import timezone
         from django.db import transaction as db_transaction
         if self.escrow_status != self.Escrow.HELD:
@@ -177,6 +181,9 @@ class WalletTransaction(models.Model):
         choices=[('pending', 'En attente'), ('completed', 'Confirmée'), ('failed', 'Échouée')])
     provider_ref = models.CharField(max_length=200, blank=True,
                                     help_text='ID session Stripe / commande PayPal')
+    provider_status = models.CharField(max_length=100, blank=True)
+    provider_token = models.CharField(max_length=500, blank=True)
+    provider_pay_token = models.CharField(max_length=500, blank=True)
     note = models.CharField(max_length=200, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -186,3 +193,38 @@ class WalletTransaction(models.Model):
 
     def __str__(self):
         return f'{self.kind.upper()} {self.amount} F — {self.user}'
+
+
+class WithdrawalRequest(models.Model):
+    """Demande de retrait du solde (propriétaire / chauffeur) vers Mobile Money.
+
+    Le montant est réservé (débité du solde) dès la demande ; un refus admin le
+    recrédite, une validation marque le virement comme effectué.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'pending', 'En attente'
+        PAID = 'paid', 'Virement effectué'
+        REJECTED = 'rejected', 'Refusée'
+
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='withdrawals')
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    method = models.CharField(max_length=20, choices=[
+        ('mtn', 'MTN Mobile Money'), ('orange', 'Orange Money'), ('card', 'Carte bancaire')])
+    phone = models.CharField(max_length=30)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    reference = models.CharField(max_length=40, unique=True)
+    admin_note = models.CharField(max_length=255, blank=True)
+    processed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='processed_withdrawals')
+    processed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        verbose_name = 'Demande de retrait'
+        verbose_name_plural = 'Demandes de retrait'
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.reference} — {self.amount} F ({self.status})'

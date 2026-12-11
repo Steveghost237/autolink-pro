@@ -5,6 +5,7 @@ services:
       dockerfile: Dockerfile
       args:
         REACT_APP_API_URL: ${REACT_APP_API_URL:-http://localhost:8000/api}
+        REACT_APP_GOOGLE_CLIENT_ID: ${REACT_APP_GOOGLE_CLIENT_ID:-889045236012-e9ahdo1fip8jg0d8cgmsrr3sr6rogfli.apps.googleusercontent.com}
     container_name: autolink-web
     restart: unless-stopped
     ports:
@@ -25,7 +26,8 @@ services:
       SECRET_KEY: ${SECRET_KEY:-change-me-in-production}
       ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost,127.0.0.1}
       CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-http://localhost:8080}
-      COMMISSION_RATE: "0.50"
+      COMMISSION_RATE: "0.15"
+      DRIVER_SHARE_RATE: "0.10"
       DATABASE_URL: ${DATABASE_URL:-sqlite:////app/data/db.sqlite3}   # postgres://... en prod
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost:8080}
       FCFA_PER_USD: ${FCFA_PER_USD:-600}
@@ -36,6 +38,22 @@ services:
       PAYPAL_CLIENT_SECRET: ${PAYPAL_CLIENT_SECRET:-}
       PAYPAL_MODE: ${PAYPAL_MODE:-sandbox}
       PAYPAL_PAYOUTS_ENABLED: ${PAYPAL_PAYOUTS_ENABLED:-false}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      # Compte propriétaire de la flotte plateforme (créé/maj par seed_demo
+      # au démarrage — toutes les voitures lui sont réassignées).
+      OWNER_USERNAME: ${OWNER_USERNAME:-proprietaire}
+      OWNER_EMAIL: ${OWNER_EMAIL:-proprietaire@autolink.cm}
+      OWNER_PASSWORD: ${OWNER_PASSWORD:-}
+      # Comptes contrôleurs techniques (créés/maj par seed_controllers au
+      # démarrage — équipe d'inspection entrée/sortie véhicules).
+      CONTROLLER1_USERNAME: ${CONTROLLER1_USERNAME:-controleur1}
+      CONTROLLER1_EMAIL: ${CONTROLLER1_EMAIL:-controleur1@autolink.cm}
+      CONTROLLER1_PASSWORD: ${CONTROLLER1_PASSWORD:-}
+      CONTROLLER2_USERNAME: ${CONTROLLER2_USERNAME:-controleur2}
+      CONTROLLER2_EMAIL: ${CONTROLLER2_EMAIL:-controleur2@autolink.cm}
+      CONTROLLER2_PASSWORD: ${CONTROLLER2_PASSWORD:-}
+      # Uploads persistants : le volume /app/data survit aux redéploiements.
+      MEDIA_ROOT: /app/data/media
     volumes:
       - autolink-db:/app/data
 
